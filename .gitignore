@@ -27,6 +27,8 @@
 !/docs/INSTALLATION.md
 
 # Private/runtime artifacts (also explicitly excluded if the allowlist changes).
+.ua/
+.understand-anything/
 Laptop-Handoff.zip
 world.json
 vault.json
