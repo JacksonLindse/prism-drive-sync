@@ -85,3 +85,27 @@ with tempfile.TemporaryDirectory() as p:
     assert s.scan(x.world) == s.scan(y.world)
     y.finish()
     print("mock API test passed")
+
+
+secret = "fixture-access-token-must-not-leak"
+drive = D()
+drive.token = secret
+original_urlopen = s.http.urlopen
+
+
+def forbidden(req, timeout):
+    assert req.get_header("Authorization") == "Bearer " + secret
+    raise urllib.error.HTTPError(req.full_url, 403, "fixture forbidden", None, None)
+
+
+s.http.urlopen = forbidden
+try:
+    try:
+        drive.call(s.API + "/fixture")
+    except urllib.error.HTTPError as error:
+        assert secret not in str(error)
+    else:
+        raise Exception("expected simulated authorization failure")
+finally:
+    s.http.urlopen = original_urlopen
+print("simulated API errors do not expose authorization headers")

@@ -1,0 +1,27 @@
+name: Windows portability tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    # GitHub-hosted Windows runners are x64. ARM64 asset selection is covered
+    # by deterministic PowerShell fixtures; native ARM64 execution is not.
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: PowerShell discovery, hooks and lifecycle fixtures
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/test_setup.ps1
+      - name: Offline sync protocol fixtures
+        run: python -B -I tests/test_sync.py
+      - name: Simulated Drive API fixtures
+        run: python -B -I tests/test_drive.py

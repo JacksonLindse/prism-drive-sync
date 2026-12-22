@@ -1,6 +1,15 @@
-﻿param([ValidateSet('Desktop','Laptop','Recover','Connect','Check')][string]$Mode='Desktop',[string]$Instance,[string]$ClientJson,[string]$WorldName)
+﻿param(
+    [ValidateSet('Desktop','Laptop','Recover','Connect','Check','Update','Uninstall')]
+    [string]$Mode='Desktop',
+    [string]$Instance,
+    [string]$ClientJson,
+    [string]$WorldName,
+    [string]$StateDirectory,
+    [switch]$PurgePrivateState
+)
 $ErrorActionPreference='Stop'
-$homeDir=Join-Path $env:LOCALAPPDATA 'PrismDriveSync'
+Import-Module -Name (Join-Path $PSScriptRoot 'Setup.Core.psm1') -Force
+$homeDir=if($StateDirectory){[IO.Path]::GetFullPath($StateDirectory)}else{Join-Path $env:LOCALAPPDATA 'PrismDriveSync'}
 $rclone=Join-Path $homeDir 'rclone.exe'
 $conf=Join-Path $homeDir 'drive.conf'
 $engine=Join-Path $homeDir 'sync.py'
@@ -15,30 +24,12 @@ function Invoke-WorldSync([string]$operation) {
 function Check-Closed {
     if(Get-Process -Name prismlauncher,javaw,java -ErrorAction SilentlyContinue){throw 'Fully exit Prism Launcher and Minecraft, then rerun setup.'}
 }
-function Get-PythonPath {
-    $candidates=@("$env:LOCALAPPDATA\Programs\Python\Python313\python.exe","$env:LOCALAPPDATA\Programs\Python\Python314\python.exe")
-    $candidates+=@(Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python*\python.exe" -ErrorAction SilentlyContinue | ForEach-Object FullName)
-    if(Get-Command py.exe -ErrorAction SilentlyContinue){
-        $candidates+=(& py.exe -3 -I -c "import sys; print(sys.executable)")
-    }
-    $candidates+=@(Get-Command python.exe -ErrorAction SilentlyContinue | Where-Object {$_.Source -notlike '*WindowsApps*'} | ForEach-Object {$_.Source})
-    foreach($item in $candidates){
-        if($item -and (Test-Path -LiteralPath $item) -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $item) 'pythonw.exe'))){
-            & $item -I -c 'import sys,tkinter;sys.exit(int(sys.version_info < (3,13)))'
-            if($LASTEXITCODE -eq 0){return $item}
-        }
-    }
-    throw 'Install Python 3.13 or newer, then run setup again. Command: winget install -e --id Python.Python.3.13 --scope user'
-}
 function Install-Rclone {
-    if(!(Test-Path -LiteralPath $rclone)){
-        $zip=Join-Path $homeDir 'rclone.zip'
-        Invoke-WebRequest -UseBasicParsing 'https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip' -OutFile $zip
-        if((Get-FileHash $zip).Hash -ne 'DD427474E0CDB8BF1461C742340C893F153EC7BEDE92E5C1C80659248EC1DFA8'){throw 'rclone download checksum failed'}
-        & tar.exe -xf $zip -C $homeDir --strip-components 1 'rclone-v1.76.1-windows-amd64/rclone.exe'
-        if($LASTEXITCODE -ne 0){throw 'Could not extract rclone'}
-    }
-    if((Get-FileHash $rclone).Hash -ne 'A85E45EA173C71FBA29698C784A2AF6173A3BAAFC522E67B409C3DE6C4AD80C7'){throw 'Unexpected rclone version'}
+    $architecture=Get-OperatingSystemArchitecture
+    $asset=Get-RcloneAsset -Architecture $architecture -Version '1.76.1'
+    if(Install-RcloneBinary -InstallDirectory $homeDir -Asset $asset){
+        Write-Host "rclone $($asset.Version) verified and installed for $architecture."
+    } else {Write-Host "rclone $($asset.Version) is already installed and verified."}
 }
 function Connect-Drive {
     if((Test-Path $conf) -and (Select-String -LiteralPath $conf -Pattern '^token = .+')){
@@ -46,9 +37,10 @@ function Connect-Drive {
         if($LASTEXITCODE -eq 0){return}
         throw 'Existing Drive authorization failed. Check your connection. For expired authorization follow README.md.'
     }
+    Assert-RcloneOAuthPortAvailable
     if(!$ClientJson){
         Write-Host 'For your own Google Desktop app, enter its downloaded client JSON path. On both PCs use the same app.'
-        $ClientJson=(Read-Host 'JSON path, or Enter to use shared rclone login').Trim().Trim('"')
+        $ClientJson=(Read-Host 'JSON path (recommended), or Enter to try the shared rclone client').Trim().Trim('"')
     }
     if($ClientJson){
         $client=(Get-Content -Raw -LiteralPath $ClientJson | ConvertFrom-Json).installed
@@ -59,101 +51,125 @@ function Connect-Drive {
     } else {
         & $rclone config create vault drive scope drive.file config_auth_no_browser true --config $conf --no-output
     }
-    if($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath $conf '^token = .+')){throw 'Sign-in incomplete. Run setup again.'}
-}
-function Set-Hooks([string]$path,[switch]$CheckOnly) {
-    $cfg=Join-Path $path 'instance.cfg'
-    $old=[IO.File]::ReadAllText($cfg)
-    $newline=if($old.Contains("`r`n")){"`r`n"}else{"`n"}
-    $parts=@($python,$engine) | ForEach-Object {
-        $part=$_.Replace('\','/')
-        if($part -match '\s'){ '\"'+$part+'\"' }else{ $part }
+    if($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath $conf '^token = .+')){
+        try {Assert-RcloneOAuthPortAvailable} catch {throw $_.Exception.Message}
+        throw 'Sign-in did not finish. Check the rclone message above, then run setup again. The token was not verified.'
     }
-    $cmd=$parts[0]+' -I '+$parts[1]+' '
-    $section=''
-    $count=0
-    $lines=New-Object 'System.Collections.Generic.List[string]'
-    foreach($line in [regex]::Split($old,'\r?\n')){
-        if($line -match '^\s*\[([^\]]+)\]'){
-            $section=$Matches[1]
-            $lines.Add($line)
-            if($section -eq 'General'){
-                $count++
-                $lines.Add('OverrideCommands=true')
-                $lines.Add('PreLaunchCommand='+$cmd+'pre')
-                $lines.Add('PostExitCommand='+$cmd+'post')
-                $lines.Add('WrapperCommand=')
-            }
-            continue
-        }
-        if($section -in 'General','UI' -and $line -match '^(OverrideCommands|PreLaunchCommand|PostExitCommand|WrapperCommand)=(.*)$'){
-            $key=$Matches[1]
-            $value=$Matches[2].Replace('\"','').Replace('"','').Trim()
-            if($key -eq 'OverrideCommands'){continue}
-            $plain=$cmd.Replace('\"','')
-            if($value -and !(($key -eq 'PreLaunchCommand' -and $value -eq ($plain+'pre')) -or ($key -eq 'PostExitCommand' -and $value -eq ($plain+'post')))){
-                throw "Unrelated $key detected. No edit made."
-            }
-            continue
-        }
-        $lines.Add($line)
-    }
-    if($count -ne 1){throw 'Expected one [General] section'}
-    $new=$lines -join $newline
-    if($CheckOnly -or $new -eq $old){return}
-    $backup=Join-Path $homeDir 'instance.cfg.before'
-    if(!(Test-Path $backup)){Copy-Item -LiteralPath $cfg -Destination $backup}
-    $tmp=$cfg+'.'+[guid]::NewGuid().ToString('N')
-    Write-LocalText $tmp $new
-    [IO.File]::Replace($tmp,$cfg,($tmp+'.before'))
 }
-$python=Get-PythonPath
+if($Mode -eq 'Uninstall'){
+    if(!(Test-Path -LiteralPath $device)){throw "No Prism Drive Sync install was found in '$homeDir'."}
+    $world=(Get-Content -Encoding UTF8 -Raw -LiteralPath $device | ConvertFrom-Json).world
+    if(!$world){throw 'The saved device configuration is invalid; no files were removed.'}
+    $instance=Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $world))
+    $uninstallPlan=Get-PrismUninstallPlan -StateDirectory $homeDir -PurgePrivateState:$PurgePrivateState
+    $answer=Read-Host 'Remove the Prism sync hooks and program files? Your world and private recovery/Drive state will be kept. Type YES to continue'
+    if($answer -cne 'YES'){Write-Host 'Uninstall cancelled. Nothing was removed.'; return}
+    if($uninstallPlan.RemovePrivateState){
+        $purge=Read-Host "This permanently removes Drive tokens, recovery records, and logs from '$homeDir'. Type DELETE to confirm"
+        if($purge -cne 'DELETE'){Write-Host 'Uninstall cancelled. No hooks, program files, or private state were changed.'; return}
+    }
+    if(Test-Path -LiteralPath (Join-Path $instance 'instance.cfg')){
+        Remove-PrismHooks -InstancePath $instance -ExpectedEngine $engine -BackupPath (Join-Path $homeDir 'instance.cfg.before') | Out-Null
+    }
+    foreach($program in $uninstallPlan.ProgramFiles){Remove-Item -LiteralPath $program -Force -ErrorAction SilentlyContinue}
+    if($uninstallPlan.RemovePrivateState){
+        Remove-Item -LiteralPath $homeDir -Recurse -Force
+        Write-Host 'Uninstall complete. Private state was removed by explicit request.'
+    } else {Write-Host "Uninstall complete. Recovery data and credentials remain in '$homeDir'."}
+    return
+}
+$pythonInfo=Get-CompatiblePython
+$python=$pythonInfo.Python
 if($Mode -eq 'Check'){Write-Host $python; return}
+if($Mode -eq 'Update'){
+    Check-Closed
+    if(!(Test-Path -LiteralPath $device)){throw "No existing install was found in '$homeDir'. Run first-device or second-device setup before updating."}
+    $saved=(Get-Content -Encoding UTF8 -Raw -LiteralPath $device | ConvertFrom-Json)
+    if(!$saved.world -or !(Test-Path -LiteralPath (Join-Path $saved.world 'level.dat'))){throw 'The saved world path is missing. Keep private state and resolve the path before updating.'}
+    New-Item -Path $homeDir -ItemType Directory -Force | Out-Null
+    Install-Rclone
+    if(Update-InstalledEngine -SourcePath (Join-Path $PSScriptRoot 'sync.py') -TargetPath $engine){
+        Write-Host 'Sync engine updated; a recoverable previous copy was retained.'
+    } else {Write-Host 'Sync engine is already up to date.'}
+    $instance=Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $saved.world))
+    $instanceConfigBackup=Join-Path $homeDir 'instance.cfg.before'
+    Set-PrismHooks -InstancePath $instance -Python $python -Engine $engine -BackupPath $instanceConfigBackup | Out-Null
+    Write-Host 'Update complete. Your world, Drive state, and credentials were not changed.'
+    return
+}
 New-Item -Path $homeDir -ItemType Directory -Force | Out-Null
 Install-Rclone
 if($Mode -eq 'Connect'){Connect-Drive;return}
 Check-Closed
 if($Mode -eq 'Recover'){Invoke-WorldSync recover;return}
 if(!$Instance){
-        $opts=@(Get-ChildItem "$env:APPDATA\PrismLauncher\instances" -Directory | Where-Object {Test-Path -LiteralPath (Join-Path $_.FullName 'mmc-pack.json')})
-        for($i=0;$i -lt $opts.Count;$i++){Write-Host "[$i] $($opts[$i].Name)"}
-        $num=Read-Host 'Choose the matching 26.4.1 Fabric instance number'
-        if($num -notmatch '^\d+$' -or [int]$num -ge $opts.Count){throw 'Invalid instance'}
-        $Instance=$opts[[int]$num].FullName
+        $roots=@(
+            (Join-Path $env:APPDATA 'PrismLauncher'),
+            (Join-Path $env:LOCALAPPDATA 'PrismLauncher'),
+            (Join-Path $env:APPDATA 'PrismLauncher-Portable'),
+            (Join-Path $env:ProgramFiles 'PrismLauncher'),
+            $PSScriptRoot
+        )
+        $launcher=Get-Command prismlauncher.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+        if($launcher){$roots+=Split-Path -Parent $launcher.Source}
+        $opts=@(Get-PrismInstances -Roots $roots)
+        if(!$opts.Count){Write-Host 'No standard Prism instances were found.'}
+        else {Write-Host 'Found Prism instances:'}
+        for($i=0;$i -lt $opts.Count;$i++){Write-Host "[$i] $($opts[$i].Name) — $($opts[$i].Path)"}
+        $selection=Read-Host 'Select an instance number, or enter C to locate a portable/custom Prism folder'
+        if($selection -match '^\d+$' -and [int]$selection -lt $opts.Count){
+            $Instance=(Select-PrismInstance -Instances $opts -Selection $selection).Path
+        } elseif($selection -match '^[cC]$'){
+            $custom=(Read-Host 'Enter the Prism instance folder or Prism data folder').Trim().Trim('"')
+            $customOptions=@(Get-PrismInstances -Roots @($custom))
+            if(!$customOptions.Count){throw 'No instance.cfg and mmc-pack.json were found in that folder. Select the instance or Prism data folder.'}
+            for($i=0;$i -lt $customOptions.Count;$i++){Write-Host "[$i] $($customOptions[$i].Name) — $($customOptions[$i].Path)"}
+            if($customOptions.Count -eq 1){$Instance=$customOptions[0].Path}
+            else {
+                $customNumber=Read-Host 'Select the Prism instance number'
+                if($customNumber -notmatch '^\d+$' -or [int]$customNumber -ge $customOptions.Count){throw 'Invalid instance'}
+                $Instance=(Select-PrismInstance -Instances $customOptions -Selection $customNumber).Path
+            }
+        } else {throw 'Invalid instance selection'}
+} else {
+        $opts=@(Get-PrismInstances -Roots @($Instance))
+        if($opts.Count -ne 1){throw 'The selected folder is not a supported Prism instance.'}
+        $Instance=$opts[0].Path
 }
 $Instance=(Resolve-Path -LiteralPath $Instance).Path
-Set-Hooks $Instance -CheckOnly
-$components=(Get-Content -Raw -LiteralPath "$Instance\mmc-pack.json" | ConvertFrom-Json).components
-if(!($components | Where-Object {$_.uid -eq 'net.minecraft' -and $_.version -eq '26.4.1'}) -or !($components | Where-Object {$_.uid -eq 'net.fabricmc.fabric-loader'})){throw 'Use a Minecraft 26.4.1 Fabric instance with matching mods.'}
-$game=Join-Path $Instance 'minecraft'
-if(!(Test-Path -LiteralPath $game)){$game=Join-Path $Instance '.minecraft'}
-if(!(Test-Path -LiteralPath $game)){throw 'Missing Minecraft directory'}
-if(Get-ChildItem -LiteralPath "$game\mods" -Filter '*minegit*.jar' -ErrorAction SilentlyContinue){throw 'Disable MineGIT first'}
-$saves=Join-Path $game 'saves'
+$instanceConfigBackup=Join-Path $homeDir 'instance.cfg.before'
+Set-PrismHooks -InstancePath $Instance -Python $python -Engine $engine -BackupPath $instanceConfigBackup -CheckOnly | Out-Null
+$instanceInfo=@(Get-PrismInstances -Roots @($Instance))[0]
+$game=$instanceInfo.GameDirectory
+$saves=$instanceInfo.SavesDirectory
 if($Mode -eq 'Laptop'){
-    if(!(Test-Path "$PSScriptRoot\world.json")){throw 'Extract the private Laptop-Handoff.zip on this PC first.'}
-    $WorldName=(Get-Content -Encoding UTF8 -Raw -LiteralPath "$PSScriptRoot\world.json" | ConvertFrom-Json).name
+    $handoff=Read-PrismHandoff -Directory $PSScriptRoot
+    $linkedWorldName=$handoff.WorldName
+    if(!$WorldName){
+        Write-Host "The linked world folder is '$linkedWorldName'."
+        $destinationName=(Read-Host 'Press Enter to use it, or enter a different empty destination folder name').Trim()
+        $WorldName=if($destinationName){$destinationName}else{$linkedWorldName}
+    }
 } elseif(!$WorldName){
-    $worlds=@(Get-ChildItem -Directory -LiteralPath $saves | Where-Object {Test-Path -LiteralPath (Join-Path $_.FullName 'level.dat')})
+    $worlds=@(Get-WorldCandidates -SavesDirectory $saves)
     if(!$worlds.Count){throw 'No Java worlds found in this instance.'}
     for($j=0;$j -lt $worlds.Count;$j++){Write-Host "[$j] $($worlds[$j].Name)"}
     $selection=Read-Host 'Select the source world folder number'
-    if($selection -notmatch '^\d+$' -or [int]$selection -ge $worlds.Count){throw 'Invalid world selection'}
-    $WorldName=$worlds[[int]$selection].Name
+    $WorldName=(Select-PrismWorld -Worlds $worlds -Selection $selection).Name
 }
 if($WorldName -isnot [string] -or !$WorldName -or $WorldName -match '[. ]$' -or $WorldName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $WorldName -match '^(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])(\.|$)'){throw 'Invalid world folder name'}
 $world=Join-Path $saves $WorldName
 if([IO.Path]::GetPathRoot($world) -ne [IO.Path]::GetPathRoot($homeDir)){throw 'Prism must be on the same volume as LocalAppData'}
 if((Test-Path $device) -and (Get-Content -Encoding UTF8 -Raw $device | ConvertFrom-Json).world -ne $world){throw 'This PC is already bound to a different instance.'}
 if($Mode -eq 'Laptop'){
-    if(!(Test-Path "$PSScriptRoot\vault.json")){throw 'Use Laptop-Handoff.zip generated on the desktop.'}
-    if((Test-Path -LiteralPath $world) -and !(Test-Path "$homeDir\baseline.json")){throw 'Existing world found. Choose an instance without that save.'}
-    if((Test-Path $link) -and (Get-FileHash $link).Hash -ne (Get-FileHash "$PSScriptRoot\vault.json").Hash){throw 'Different vault already connected'}
-    if(!(Test-Path $link)){Copy-Item "$PSScriptRoot\vault.json" $link}
+    Assert-WorldDestination -WorldPath $world -Mode Laptop -HasBaseline:(Test-Path "$homeDir\baseline.json")
+    $handoffLink=Join-Path $PSScriptRoot 'vault.json'
+    if((Test-Path $link) -and (Get-FileHash $link).Hash -ne (Get-FileHash $handoffLink).Hash){throw 'Different vault already connected'}
+    if(!(Test-Path $link)){Copy-Item -LiteralPath $handoffLink -Destination $link}
     New-Item -ItemType Directory -Path "$game\saves" -Force | Out-Null
-} elseif(!(Test-Path "$world\level.dat")){throw 'Missing desktop save'}
+} else {Assert-WorldDestination -WorldPath $world -Mode Desktop}
 Write-LocalText $device (@{world=$world}|ConvertTo-Json -Compress)
-Copy-Item -LiteralPath "$PSScriptRoot\sync.py" -Destination $engine -Force
+Update-InstalledEngine -SourcePath (Join-Path $PSScriptRoot 'sync.py') -TargetPath $engine | Out-Null
 Connect-Drive
 Check-Closed
 if($Mode -eq 'Desktop' -and !(Test-Path $link)){Invoke-WorldSync seed}
@@ -164,7 +180,7 @@ if($Mode -eq 'Desktop' -and !(Test-Path "$homeDir\verified.flag")){
     Write-LocalText "$homeDir\verified.flag" 'verified'
 }
 Check-Closed
-Set-Hooks $Instance
+Set-PrismHooks -InstancePath $Instance -Python $python -Engine $engine -BackupPath $instanceConfigBackup | Out-Null
 if($Mode -eq 'Desktop'){
     $worldInfo=Join-Path $homeDir 'world.json'
     Write-LocalText $worldInfo (@{name=$WorldName}|ConvertTo-Json -Compress)

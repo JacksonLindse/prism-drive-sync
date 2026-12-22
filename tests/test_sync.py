@@ -1,8 +1,11 @@
 import gzip
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import io
 import uuid
 from pathlib import Path
 
@@ -47,6 +50,19 @@ def blocked(fn):
 with tempfile.TemporaryDirectory() as t:
     root = Path(t)
     s.ROOT = root
+    s.valid("世界 & save/region-1.mca")
+    for unsafe_component in (
+        "con",
+        "aux.txt",
+        "COM1",
+        "LPT9.log",
+        "bad.",
+        "bad ",
+        "bad*name",
+        "bad?name",
+        "bad|name",
+    ):
+        blocked(lambda name=unsafe_component: s.valid(name))
     a = root / "pc"
     b = root / "lap"
     a.mkdir()
@@ -61,6 +77,9 @@ with tempfile.TemporaryDirectory() as t:
     (x.world / "other.mca").write_bytes(b"foo")
     cache = "DistantHorizons.sqlite"
     (x.world / cache).write_bytes(b"cache")
+    unicode_region = "世界 & Save/region-2.mca"
+    (x.world / unicode_region).parent.mkdir(parents=True)
+    (x.world / unicode_region).write_bytes(b"unicode-path")
     shutil.copytree(x.world, a / "original")
     x.seed()
     shutil.copy2(x.link, y.link)
@@ -86,8 +105,73 @@ with tempfile.TemporaryDirectory() as t:
         (x.world / region).read_bytes() == b"new"
         and (x.world / cache).read_bytes() == b"cache"
         and not (x.world / "other.mca").exists()
+        and (x.world / unicode_region).read_bytes() == b"unicode-path"
     )
     x.finish()
+    x.pre()
+    interrupted = s.read(x.lock)
+    interrupted_old = x.home / "previous-interrupted"
+    x.world.rename(interrupted_old)
+    interrupted.update(old=str(interrupted_old), phase="swap")
+    s.save(x.lock, interrupted)
+    x.finish(True)
+    assert x.world.is_dir() and not x.lock.exists()
+    assert (x.world / unicode_region).read_bytes() == b"unicode-path"
+
+    class Pipe:
+        def __init__(self):
+            self.lines = []
+            self.closed = False
+
+        def write(self, line):
+            self.lines.append(line)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class Popup:
+        def __init__(self):
+            self.stdin = Pipe()
+
+    popup = Popup()
+    old_vault, old_drive = s.Vault, s.Drive
+    old_popen = subprocess.Popen
+    had_detached = hasattr(subprocess, "DETACHED_PROCESS")
+    had_group = hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP")
+    old_detached = getattr(subprocess, "DETACHED_PROCESS", None)
+    old_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", None)
+
+    class FailedVault:
+        def __init__(self, *args):
+            pass
+
+        def finish(self, progress=None):
+            raise RuntimeError("fixture sync failure")
+
+    try:
+        s.Vault = FailedVault
+        s.Drive = lambda: object()
+        subprocess.Popen = lambda *args, **kwargs: popup
+        subprocess.DETACHED_PROCESS = 0
+        subprocess.CREATE_NEW_PROCESS_GROUP = 0
+        blocked(lambda: s.finish_post(x.world))
+        status = json.loads(popup.stdin.lines[-1])
+        assert status[3] == "error" and "stopped" in status[0].lower()
+        assert popup.stdin.closed
+    finally:
+        s.Vault, s.Drive, subprocess.Popen = old_vault, old_drive, old_popen
+        if had_detached:
+            subprocess.DETACHED_PROCESS = old_detached
+        else:
+            del subprocess.DETACHED_PROCESS
+        if had_group:
+            subprocess.CREATE_NEW_PROCESS_GROUP = old_group
+        else:
+            del subprocess.CREATE_NEW_PROCESS_GROUP
+
     (y.world / region).write_bytes(b"unknown")
     blocked(y.pre)
     for k in (
