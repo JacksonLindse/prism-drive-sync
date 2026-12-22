@@ -208,13 +208,31 @@ def ignored(k):
     )
 
 
+def _reserved_component(name):
+    isreserved = getattr(os.path, "isreserved", None)
+    if isreserved is not None:
+        return isreserved(name)
+    if (
+        not name
+        or name[-1] in ". "
+        or any(ord(char) < 32 or char in '<>:"\\|?*' for char in name)
+    ):
+        return True
+    stem = name.split(".", 1)[0].rstrip(" ").upper()
+    return stem in ("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$") or (
+        len(stem) == 4
+        and stem[:3] in ("COM", "LPT")
+        and stem[3] in "123456789¹²³"
+    )
+
+
 def valid(k):
     check(
         k
         and not any(c in k for c in "\\:\x00")
         and all(
             x
-            and not os.path.isreserved(x)
+            and not _reserved_component(x)
             and x not in (".", "..")
             and x.lower() != ".git"
             for x in k.split("/")

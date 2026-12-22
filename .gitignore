@@ -1,14 +1,54 @@
-# Only explicitly reviewed project files belong in this public tree.
+# Public files are allowlisted so local handoffs, runtime state and plans
+# cannot be accidentally published.
 *
 !/.gitignore
 !/.gitattributes
 !/README.md
 !/Setup.ps1
+!/Setup.Core.psm1
 !/sync.py
 !/Install-Desktop.cmd
 !/Install-Laptop.cmd
 !/Recover.cmd
+!/Update.cmd
+!/Uninstall.cmd
 !/tests/
+/tests/*
 !/tests/test_drive.py
 !/tests/test_sync.py
-!/tests/hooks.ps1
+!/tests/test_setup.ps1
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/windows.yml
+!/docs/
+/docs/*
+!/docs/INSTALLATION.md
+
+# Private/runtime artifacts (also explicitly excluded if the allowlist changes).
+Laptop-Handoff.zip
+world.json
+vault.json
+device.json
+drive.conf
+*.token
+sync.log
+session.json
+baseline.json
+verified.flag
+initializing.json
+initial-head.json
+initial-snapshot.json
+checkpoints/
+previous-*
+staging-*
+restore-test-*
+*.before
+*.previous-*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+coverage/
+dist/
+build/
