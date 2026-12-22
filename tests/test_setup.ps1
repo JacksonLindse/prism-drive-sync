@@ -122,6 +122,16 @@ try {
     New-Item -ItemType Directory -Path $handoffDirectory | Out-Null
     [IO.File]::WriteAllText((Join-Path $handoffDirectory 'world.json'), (@{name=$worldName} | ConvertTo-Json -Compress))
     [IO.File]::WriteAllText((Join-Path $handoffDirectory 'vault.json'), (@{folder='fixture-folder-id';head='fixture-head-id'} | ConvertTo-Json -Compress))
+    $archive=Join-Path $root 'Laptop-Handoff.zip'
+    $extracted=Join-Path $root 'Second PC'
+    New-PrismHandoff -SourceDirectory (Split-Path -Parent $PSScriptRoot) -StateDirectory $handoffDirectory -Destination $archive
+    Expand-Archive -LiteralPath $archive -DestinationPath $extracted
+    foreach($part in 'Setup.Core.psm1','Setup.ps1','drive_auth.py','Install-Laptop.cmd','sync.py','world.json','vault.json'){
+        Assert-True (Test-Path -LiteralPath (Join-Path $extracted $part)) "Handoff missing $part"
+    }
+    Assert-True (!(Test-Path -LiteralPath (Join-Path $extracted 'drive.conf'))) 'Never package credentials'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $extracted 'Setup.ps1') -Mode Check
+    Assert-Equal $LASTEXITCODE 0 'Extracted laptop setup must load its module and detect Python'
     $handoff = Read-PrismHandoff -Directory $handoffDirectory
     Assert-Equal $handoff.WorldName $worldName 'Legacy handoffs should preserve the linked world name'
     Assert-Equal $handoff.Link.folder 'fixture-folder-id' 'Legacy handoffs should preserve the vault identifier'
@@ -290,6 +300,8 @@ try {
     New-Item -ItemType Directory -Path $purgeState | Out-Null
     [IO.File]::WriteAllText((Join-Path $purgeState 'device.json'), (@{world=$uninstallWorld} | ConvertTo-Json -Compress))
     [IO.File]::WriteAllText((Join-Path $purgeState 'sync.py'), 'test engine')
+    $unrelated=Join-Path $purgeState 'unrelated.txt'
+    [IO.File]::WriteAllText($unrelated,'keep me')
     $purgeAnswers = New-Object 'System.Collections.Generic.Queue[string]'
     $purgeAnswers.Enqueue('YES')
     $purgeAnswers.Enqueue('DELETE')
@@ -298,7 +310,8 @@ try {
         function Read-Host { param([string]$Prompt) return $answers.Dequeue() }
         . $scriptPath -Mode Uninstall -StateDirectory $statePath -PurgePrivateState
     } $purgeAnswers $setupScriptPath $purgeState
-    Assert-True (!(Test-Path -LiteralPath $purgeState)) 'Explicit confirmed uninstall should remove the private state directory'
+    Assert-True (Test-Path -LiteralPath $unrelated) 'Purge must preserve unrelated files'
+    Assert-True (!(Test-Path -LiteralPath (Join-Path $purgeState 'device.json'))) 'Purge should remove known private state'
     Assert-True (Test-Path -LiteralPath (Join-Path $uninstallWorld 'level.dat')) 'Full uninstall should still preserve world data'
     Write-Host 'Setup discovery tests passed'
 } finally {

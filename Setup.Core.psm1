@@ -65,7 +65,7 @@ function Test-PythonRuntime {
 
     if (!(Test-Path -LiteralPath $PythonPath -PathType Leaf)) { return $null }
     $pythonw = Join-Path (Split-Path -Parent $PythonPath) 'pythonw.exe'
-    if (!(Test-Path -LiteralPath $pythonw -PathType Leaf)) { return $null }
+    if (!(Test-Path -LiteralPath $pythonw -PathType Leaf)) { $pythonw = $PythonPath }
     # Windows PowerShell 5.1 strips embedded double quotes from native arguments.
     $script = "import json,platform,sys,tkinter; print(json.dumps(dict(version=platform.python_version(), architecture=platform.machine())))"
     try {
@@ -111,7 +111,7 @@ function Get-CompatiblePython {
             Architecture = $architecture
         }
     }
-    throw "A compatible Python $MinimumVersion or newer installation with Tkinter and pythonw.exe was not found. Install Python from python.org with Tcl/Tk support, then rerun setup."
+    throw "A compatible Python $MinimumVersion or newer installation with Tkinter was not found. Install Python from python.org with Tcl/Tk support, then rerun setup."
 }
 
 function Get-PrismInstances {
@@ -236,6 +236,21 @@ function Read-PrismHandoff {
     return [pscustomobject]@{ WorldName = [string]$world.name; Link = $link }
 }
 
+function New-PrismHandoff {
+    param([string]$SourceDirectory, [string]$StateDirectory, [string]$Destination)
+    $parts = @(
+        (Join-Path $StateDirectory 'vault.json')
+        (Join-Path $StateDirectory 'world.json')
+        foreach ($name in 'sync.py','drive_auth.py','Setup.ps1','Setup.Core.psm1','Install-Laptop.cmd','Update.cmd','Uninstall.cmd','Recover.cmd','README.md','docs\INSTALLATION.md') {
+            Join-Path $SourceDirectory $name
+        }
+    )
+    foreach ($file in $parts) {
+        if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Cannot build handoff. Missing $file" }
+    }
+    Compress-Archive -LiteralPath $parts -DestinationPath $Destination -Force
+}
+
 function Get-PrismUninstallPlan {
     [CmdletBinding()]
     param(
@@ -275,7 +290,7 @@ function Assert-RcloneOAuthPortAvailable {
         }
     }
     if (!$available) {
-        throw "rclone's OAuth callback uses 127.0.0.1:$Port, and that port is occupied or Windows-reserved. rclone cannot choose another port. Try again when the port is free, or use rclone remote setup on another trusted PC where this callback port works and securely transfer the private rclone configuration. Never share its token or config file."
+        throw "rclone's OAuth callback uses 127.0.0.1:$Port, and that port is occupied or Windows-reserved. rclone cannot choose another port. Provide a personal Google Desktop OAuth JSON to use an available port automatically. Never share its token or config file."
     }
 }
 
@@ -628,6 +643,7 @@ Export-ModuleMember -Function @(
     'Select-PrismWorld',
     'Assert-WorldDestination',
     'Read-PrismHandoff',
+    'New-PrismHandoff',
     'Get-PrismUninstallPlan',
     'Assert-RcloneOAuthPortAvailable',
     'Get-RcloneAsset',

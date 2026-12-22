@@ -46,6 +46,7 @@ On Windows with Python 3.12 or newer and PowerShell:
 ```powershell
 python -B -I tests/test_sync.py
 python -B -I tests/test_drive.py
+python -B -I tests/test_auth.py
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/test_setup.ps1
 ```
 

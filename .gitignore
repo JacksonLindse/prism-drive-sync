@@ -7,6 +7,7 @@
 !/Setup.ps1
 !/Setup.Core.psm1
 !/sync.py
+!/drive_auth.py
 !/Install-Desktop.cmd
 !/Install-Laptop.cmd
 !/Recover.cmd
@@ -15,6 +16,7 @@
 !/tests/
 /tests/*
 !/tests/test_drive.py
+!/tests/test_auth.py
 !/tests/test_sync.py
 !/tests/test_setup.ps1
 !/.github/

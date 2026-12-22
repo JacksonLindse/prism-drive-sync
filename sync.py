@@ -220,9 +220,7 @@ def _reserved_component(name):
         return True
     stem = name.split(".", 1)[0].rstrip(" ").upper()
     return stem in ("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$") or (
-        len(stem) == 4
-        and stem[:3] in ("COM", "LPT")
-        and stem[3] in "123456789¹²³"
+        len(stem) == 4 and stem[:3] in ("COM", "LPT") and stem[3] in "123456789¹²³"
     )
 
 
@@ -390,6 +388,41 @@ def stage(d, m, world, local, target):
     check(scan(target) == hashes(m), "Staged world mismatch")
 
 
+def swap_directory(world, home):
+    """Keep both renames on the save volume, outside the singleplayer menu."""
+    if (
+        world.drive.casefold() == home.drive.casefold()
+        and world.parent.stat().st_dev == home.stat().st_dev
+    ):
+        return home
+    staging = world.parent.parent / ".prism-drive-sync"
+    check(not staging.is_symlink() and not staging.is_junction(), "Unsafe staging path")
+    staging.mkdir(exist_ok=True)
+    check(
+        staging.stat().st_dev == world.parent.stat().st_dev,
+        "Staging must be on the saves volume",
+    )
+    return staging
+
+
+def check_world_closed(world):
+    # Minecraft holds a byte-range lock while a world is open. Test that
+    # specific save instead of blocking every Java process on the computer.
+    lock = world / "session.lock"
+    if os.name != "nt" or not lock.exists():
+        return
+    import msvcrt
+
+    try:
+        with lock.open("rb") as stream:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError as exc:
+        raise RuntimeError(
+            "Close Minecraft. The selected save is locked or unavailable."
+        ) from exc
+
+
 class Vault:
     """One local copy, one shared head and one unique claim ID per generation."""
 
@@ -468,12 +501,9 @@ class Vault:
         m = manifest(self.d, h)
         if local != hashes(m):
             # Never patch the live save in place. Verify a sibling tree first.
-            target = self.home / ("staging-" + stamp())
-            old = self.home / ("previous-" + stamp())
-            check(
-                self.world.drive == target.drive,
-                "Keep Prism and sync data on the same drive",
-            )
+            storage = swap_directory(self.world, self.home)
+            target = storage / ("staging-" + stamp())
+            old = storage / ("previous-" + stamp())
             s.update(target=str(target), old=str(old), phase="download")
             save(self.lock, s)
             stage(self.d, m, self.world, local, target)
@@ -483,7 +513,10 @@ class Vault:
                     if ignored(k) and k.lower() != "session.lock":
                         dst = target / k
                         dst.parent.mkdir(exist_ok=True, parents=True)
-                        os.link(self.world / k, dst)
+                        try:
+                            os.link(self.world / k, dst)
+                        except OSError:
+                            shutil.copy2(self.world / k, dst)
             s["phase"] = "swap"
             save(self.lock, s)
             if local:
@@ -501,7 +534,7 @@ class Vault:
                 if previous.exists():
                     path = Path(read(previous)["path"])
                     if (
-                        path.parent == self.home
+                        path.parent == storage
                         and path.name.startswith("previous-")
                         and path != old
                         and path.is_dir()
@@ -652,10 +685,13 @@ def show_sync_progress():
 
 def finish_post(world):
     popup = None
+    windowed = Path(sys.executable).with_name("pythonw.exe")
+    if not windowed.is_file():
+        windowed = Path(sys.executable)
     try:
         popup = subprocess.Popen(
             [
-                Path(sys.executable).with_name("pythonw.exe"),
+                windowed,
                 "-I",
                 __file__,
                 "progress-window",
@@ -711,14 +747,7 @@ def main():
             Path(os.environ["INST_MC_DIR"]).resolve() == world.parent.parent.resolve(),
             "Wrong Prism instance",
         )
-    if op in ("seed", "recover", "test", "verify"):
-        task = subprocess.check_output(
-            ["tasklist.exe", "/FO", "CSV"], creationflags=subprocess.CREATE_NO_WINDOW
-        ).lower()
-        check(
-            b'"javaw.exe"' not in task and b'"java.exe"' not in task,
-            "Close Minecraft and Java before maintenance",
-        )
+    check_world_closed(world)
     log("Starting " + op)
     if op == "post":
         finish_post(world)

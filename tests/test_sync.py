@@ -81,6 +81,14 @@ with tempfile.TemporaryDirectory() as t:
     (x.world / unicode_region).parent.mkdir(parents=True)
     (x.world / unicode_region).write_bytes(b"unicode-path")
     shutil.copytree(x.world, a / "original")
+    if os.name == "nt":
+        import msvcrt
+
+        game_lock = x.world / "session.lock"
+        with game_lock.open("w+b") as stream:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            blocked(lambda: s.check_world_closed(x.world))
+        s.check_world_closed(x.world)
     x.seed()
     shutil.copy2(x.link, y.link)
     x.pre()
@@ -100,7 +108,13 @@ with tempfile.TemporaryDirectory() as t:
     blocked(x.pre)
     d.corrupt = False
     x.finish(True)
-    x.pre()
+    from unittest.mock import patch
+
+    swap = root / "separate game volume"
+    swap.mkdir()
+    with patch.object(s, "swap_directory", return_value=swap):
+        x.pre()
+    assert any(swap.glob("previous-*"))
     assert (
         (x.world / region).read_bytes() == b"new"
         and (x.world / cache).read_bytes() == b"cache"
@@ -154,10 +168,18 @@ with tempfile.TemporaryDirectory() as t:
     try:
         s.Vault = FailedVault
         s.Drive = lambda: object()
-        subprocess.Popen = lambda *args, **kwargs: popup
+        launched = []
+
+        def fake_popen(args, **kwargs):
+            launched.append(args[0])
+            return popup
+
+        subprocess.Popen = fake_popen
         subprocess.DETACHED_PROCESS = 0
         subprocess.CREATE_NEW_PROCESS_GROUP = 0
-        blocked(lambda: s.finish_post(x.world))
+        with patch.object(sys, "executable", str(root / "python.exe")):
+            blocked(lambda: s.finish_post(x.world))
+        assert launched == [root / "python.exe"]
         status = json.loads(popup.stdin.lines[-1])
         assert status[3] == "error" and "stopped" in status[0].lower()
         assert popup.stdin.closed

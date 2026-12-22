@@ -25,3 +25,5 @@ jobs:
         run: python -B -I tests/test_sync.py
       - name: Simulated Drive API fixtures
         run: python -B -I tests/test_drive.py
+      - name: Loopback login and config preservation
+        run: python -B -I tests/test_auth.py

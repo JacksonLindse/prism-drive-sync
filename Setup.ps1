@@ -22,7 +22,15 @@ function Invoke-WorldSync([string]$operation) {
     if($LASTEXITCODE -ne 0){throw "Sync stopped. See $homeDir\sync.log. Do not play on another computer."}
 }
 function Check-Closed {
-    if(Get-Process -Name prismlauncher,javaw,java -ErrorAction SilentlyContinue){throw 'Fully exit Prism Launcher and Minecraft, then rerun setup.'}
+    if(Get-Process -Name prismlauncher -ErrorAction SilentlyContinue){throw 'Fully exit Prism Launcher first.'}
+    if(Get-Process -Name javaw,java -ErrorAction SilentlyContinue){
+        $clients=Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'"
+        foreach($client in $clients){
+            if(!$client.CommandLine -or $client.CommandLine -match '(?i)net\.minecraft\.client|KnotClient|PrismLauncher|--gameDir\b|--launchTarget\s+\S*client'){
+                throw 'Close Minecraft or any unidentifiable Java processes before setup.'
+            }
+        }
+    }
 }
 function Install-Rclone {
     $architecture=Get-OperatingSystemArchitecture
@@ -32,23 +40,21 @@ function Install-Rclone {
     } else {Write-Host "rclone $($asset.Version) is already installed and verified."}
 }
 function Connect-Drive {
-    if((Test-Path $conf) -and (Select-String -LiteralPath $conf -Pattern '^token = .+')){
+    if((Test-Path -LiteralPath $conf) -and (Select-String -LiteralPath $conf -Pattern '^token = .+')){
         & $rclone about vault: --config $conf --json --retries 1 | Out-Null
         if($LASTEXITCODE -eq 0){return}
         throw 'Existing Drive authorization failed. Check your connection. For expired authorization follow README.md.'
     }
-    Assert-RcloneOAuthPortAvailable
     if(!$ClientJson){
         Write-Host 'For your own Google Desktop app, enter its downloaded client JSON path. On both PCs use the same app.'
         $ClientJson=(Read-Host 'JSON path (recommended), or Enter to try the shared rclone client').Trim().Trim('"')
     }
     if($ClientJson){
-        $client=(Get-Content -Raw -LiteralPath $ClientJson | ConvertFrom-Json).installed
-        if($client.client_id -notmatch '^[a-z0-9-]+\.apps\.googleusercontent\.com$' -or $client.client_secret -notmatch '^[a-zA-Z0-9_-]+$'){throw 'Expected a Google Desktop OAuth client JSON'}
-        $lines=@('[vault]','type = drive','scope = drive.file',('client_id = '+$client.client_id),('client_secret = '+$client.client_secret))
-        Write-LocalText $conf (($lines -join [Environment]::NewLine)+[Environment]::NewLine)
-        & $rclone config update vault config_auth_no_browser true --config $conf --no-output
+        & $python -B -I (Join-Path $PSScriptRoot 'drive_auth.py') $homeDir $ClientJson
+        if($LASTEXITCODE -ne 0){throw 'Personal Google sign-in was not completed.'}
+        return
     } else {
+        Assert-RcloneOAuthPortAvailable
         & $rclone config create vault drive scope drive.file config_auth_no_browser true --config $conf --no-output
     }
     if($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath $conf '^token = .+')){
@@ -56,7 +62,11 @@ function Connect-Drive {
         throw 'Sign-in did not finish. Check the rclone message above, then run setup again. The token was not verified.'
     }
 }
+if($Mode -in 'Update','Uninstall','Desktop','Laptop' -and (Test-Path -LiteralPath "$homeDir\session.json")){
+    throw 'Unfinished session. Inspect sync.log and recover on the last active computer first.'
+}
 if($Mode -eq 'Uninstall'){
+    Check-Closed
     if(!(Test-Path -LiteralPath $device)){throw "No Prism Drive Sync install was found in '$homeDir'."}
     $world=(Get-Content -Encoding UTF8 -Raw -LiteralPath $device | ConvertFrom-Json).world
     if(!$world){throw 'The saved device configuration is invalid; no files were removed.'}
@@ -65,7 +75,7 @@ if($Mode -eq 'Uninstall'){
     $answer=Read-Host 'Remove the Prism sync hooks and program files? Your world and private recovery/Drive state will be kept. Type YES to continue'
     if($answer -cne 'YES'){Write-Host 'Uninstall cancelled. Nothing was removed.'; return}
     if($uninstallPlan.RemovePrivateState){
-        $purge=Read-Host "This permanently removes Drive tokens, recovery records, and logs from '$homeDir'. Type DELETE to confirm"
+        $purge=Read-Host "This permanently removes known Drive settings, indexes, and logs from '$homeDir'. Type DELETE to confirm"
         if($purge -cne 'DELETE'){Write-Host 'Uninstall cancelled. No hooks, program files, or private state were changed.'; return}
     }
     if(Test-Path -LiteralPath (Join-Path $instance 'instance.cfg')){
@@ -73,8 +83,15 @@ if($Mode -eq 'Uninstall'){
     }
     foreach($program in $uninstallPlan.ProgramFiles){Remove-Item -LiteralPath $program -Force -ErrorAction SilentlyContinue}
     if($uninstallPlan.RemovePrivateState){
-        Remove-Item -LiteralPath $homeDir -Recurse -Force
-        Write-Host 'Uninstall complete. Private state was removed by explicit request.'
+        # Only remove known files. Never recursively remove a user-specified directory.
+        foreach($name in 'drive.conf','drive.conf.old','device.json','world.json','vault.json','initializing.json','initial-head.json','initial-snapshot.json','baseline.json','running.lock','verified.flag','sync.log'){
+            $item=Join-Path $homeDir $name
+            if(Test-Path -LiteralPath $item -PathType Leaf){Remove-Item -LiteralPath $item -Force}
+        }
+        if(!(Get-ChildItem -LiteralPath $homeDir -Force | Select-Object -First 1)){
+            [IO.Directory]::Delete($homeDir,$false)
+        }
+        Write-Host 'Known private settings removed. Review remaining local backups and files separately.'
     } else {Write-Host "Uninstall complete. Recovery data and credentials remain in '$homeDir'."}
     return
 }
@@ -87,11 +104,12 @@ if($Mode -eq 'Update'){
     $saved=(Get-Content -Encoding UTF8 -Raw -LiteralPath $device | ConvertFrom-Json)
     if(!$saved.world -or !(Test-Path -LiteralPath (Join-Path $saved.world 'level.dat'))){throw 'The saved world path is missing. Keep private state and resolve the path before updating.'}
     New-Item -Path $homeDir -ItemType Directory -Force | Out-Null
+    $instance=Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $saved.world))
+    Set-PrismHooks -InstancePath $instance -Python $python -Engine $engine -CheckOnly | Out-Null
     Install-Rclone
     if(Update-InstalledEngine -SourcePath (Join-Path $PSScriptRoot 'sync.py') -TargetPath $engine){
         Write-Host 'Sync engine updated; a recoverable previous copy was retained.'
     } else {Write-Host 'Sync engine is already up to date.'}
-    $instance=Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $saved.world))
     $instanceConfigBackup=Join-Path $homeDir 'instance.cfg.before'
     Set-PrismHooks -InstancePath $instance -Python $python -Engine $engine -BackupPath $instanceConfigBackup | Out-Null
     Write-Host 'Update complete. Your world, Drive state, and credentials were not changed.'
@@ -159,23 +177,22 @@ if($Mode -eq 'Laptop'){
 }
 if($WorldName -isnot [string] -or !$WorldName -or $WorldName -match '[. ]$' -or $WorldName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $WorldName -match '^(CON|AUX|PRN|NUL|COM[0-9]|LPT[0-9])(\.|$)'){throw 'Invalid world folder name'}
 $world=Join-Path $saves $WorldName
-if([IO.Path]::GetPathRoot($world) -ne [IO.Path]::GetPathRoot($homeDir)){throw 'Prism must be on the same volume as LocalAppData'}
-if((Test-Path $device) -and (Get-Content -Encoding UTF8 -Raw $device | ConvertFrom-Json).world -ne $world){throw 'This PC is already bound to a different instance.'}
+if((Test-Path -LiteralPath $device) -and (Get-Content -Encoding UTF8 -Raw -LiteralPath $device | ConvertFrom-Json).world -ne $world){throw 'This PC is already bound to a different instance.'}
 if($Mode -eq 'Laptop'){
-    Assert-WorldDestination -WorldPath $world -Mode Laptop -HasBaseline:(Test-Path "$homeDir\baseline.json")
+    Assert-WorldDestination -WorldPath $world -Mode Laptop -HasBaseline:(Test-Path -LiteralPath "$homeDir\baseline.json")
     $handoffLink=Join-Path $PSScriptRoot 'vault.json'
-    if((Test-Path $link) -and (Get-FileHash $link).Hash -ne (Get-FileHash $handoffLink).Hash){throw 'Different vault already connected'}
-    if(!(Test-Path $link)){Copy-Item -LiteralPath $handoffLink -Destination $link}
+    if((Test-Path -LiteralPath $link) -and (Get-FileHash -LiteralPath $link).Hash -ne (Get-FileHash -LiteralPath $handoffLink).Hash){throw 'Different vault already connected'}
+    if(!(Test-Path -LiteralPath $link)){Copy-Item -LiteralPath $handoffLink -Destination $link}
     New-Item -ItemType Directory -Path "$game\saves" -Force | Out-Null
 } else {Assert-WorldDestination -WorldPath $world -Mode Desktop}
 Write-LocalText $device (@{world=$world}|ConvertTo-Json -Compress)
 Update-InstalledEngine -SourcePath (Join-Path $PSScriptRoot 'sync.py') -TargetPath $engine | Out-Null
 Connect-Drive
 Check-Closed
-if($Mode -eq 'Desktop' -and !(Test-Path $link)){Invoke-WorldSync seed}
-if(Test-Path "$homeDir\session.json"){throw 'An unfinished session exists. See README.md.'}
+if($Mode -eq 'Desktop' -and !(Test-Path -LiteralPath $link)){Invoke-WorldSync seed}
+if(Test-Path -LiteralPath "$homeDir\session.json"){throw 'An unfinished session exists. See README.md.'}
 Invoke-WorldSync test
-if($Mode -eq 'Desktop' -and !(Test-Path "$homeDir\verified.flag")){
+if($Mode -eq 'Desktop' -and !(Test-Path -LiteralPath "$homeDir\verified.flag")){
     Invoke-WorldSync verify
     Write-LocalText "$homeDir\verified.flag" 'verified'
 }
@@ -184,8 +201,7 @@ Set-PrismHooks -InstancePath $Instance -Python $python -Engine $engine -BackupPa
 if($Mode -eq 'Desktop'){
     $worldInfo=Join-Path $homeDir 'world.json'
     Write-LocalText $worldInfo (@{name=$WorldName}|ConvertTo-Json -Compress)
-    $parts=@($link,$worldInfo,"$PSScriptRoot\sync.py","$PSScriptRoot\Setup.ps1","$PSScriptRoot\Install-Laptop.cmd","$PSScriptRoot\Recover.cmd","$PSScriptRoot\README.md")
-    Compress-Archive -LiteralPath $parts -DestinationPath "$PSScriptRoot\Laptop-Handoff.zip" -Force
+    New-PrismHandoff -SourceDirectory $PSScriptRoot -StateDirectory $homeDir -Destination "$PSScriptRoot\Laptop-Handoff.zip"
     Write-Host "Transfer Laptop-Handoff.zip to the other PC. No Google tokens included."
 }
 Write-Host 'Setup complete. Launch this instance normally. Wait for Drive verified before switching.'
