@@ -66,7 +66,8 @@ function Test-PythonRuntime {
     if (!(Test-Path -LiteralPath $PythonPath -PathType Leaf)) { return $null }
     $pythonw = Join-Path (Split-Path -Parent $PythonPath) 'pythonw.exe'
     if (!(Test-Path -LiteralPath $pythonw -PathType Leaf)) { return $null }
-    $script = 'import json,platform,sys,tkinter; print(json.dumps({"version":"%d.%d.%d"%sys.version_info[:3],"architecture":platform.machine()}))'
+    # Windows PowerShell 5.1 strips embedded double quotes from native arguments.
+    $script = "import json,platform,sys,tkinter; print(json.dumps(dict(version=platform.python_version(), architecture=platform.machine())))"
     try {
         $output = & $PythonPath -I -c $script 2>$null
         if ($LASTEXITCODE -ne 0) { return $null }

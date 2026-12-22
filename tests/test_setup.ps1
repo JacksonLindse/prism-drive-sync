@@ -22,8 +22,18 @@ function Assert-Throws([scriptblock]$action, [string]$message) {
 $root = Join-Path ([IO.Path]::GetTempPath()) ("Prism Drive Tests " + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
 try {
-    # Python capability probing is injectable so these checks do not depend on
-    # Python/Tkinter installed on the CI host.
+    # Exercise native argument passing in Windows PowerShell, including python -c.
+    $native = Get-Command python.exe -ErrorAction SilentlyContinue | Where-Object Source -NotLike '*\WindowsApps\*' | Select-Object -First 1
+    if ($native -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $native.Source) 'pythonw.exe'))) {
+        & $native.Source -B -I -c 'import tkinter,sys; sys.exit(int(sys.version_info < (3,12)))'
+        if ($LASTEXITCODE -eq 0) {
+            $real = Get-CompatiblePython -Candidates @($native.Source)
+            Assert-Equal $real.Python $native.Source 'The native Python capability probe failed'
+            Write-Host "Verified native Python $($real.Version)"
+        }
+    }
+
+    # Inject additional runtimes to test configurations absent on this host.
     $probe = {
         param($path)
         if ($path -eq 'C:\No Tk\python.exe') {
